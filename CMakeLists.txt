@@ -61,10 +61,28 @@ set_target_properties(CudaSPH_kernels PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 
+# Library: CudaSPH_sph (SPH solver CUDA kernels)
+add_library(CudaSPH_sph STATIC
+    src/sph/cuda_kernels.cu
+)
+target_include_directories(CudaSPH_sph PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(CudaSPH_sph PUBLIC
+    CUDA::cudart
+)
+set_target_properties(CudaSPH_sph PROPERTIES
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    POSITION_INDEPENDENT_CODE ON
+)
+
 # Library: CudaSPH_grid (grid handling, depends on Discregrid/Eigen)
 add_library(CudaSPH_grid STATIC
     src/grid/grid_transfer.cpp
     src/grid/cuda_grid_sampler.cu
+    # Include Discregrid's gauss quadrature for volume map generation
+    Discregrid-master/cmd/generate_density_map/gauss_quadrature.cpp
 )
 target_include_directories(CudaSPH_grid PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -72,6 +90,8 @@ target_include_directories(CudaSPH_grid PUBLIC
 target_include_directories(CudaSPH_grid PUBLIC
     ${EIGEN3_INCLUDE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/Discregrid-master/discregrid/include
+    # Include path for SPH kernel and gauss quadrature headers
+    ${CMAKE_CURRENT_SOURCE_DIR}/Discregrid-master/cmd/generate_density_map
 )
 target_link_libraries(CudaSPH_grid PUBLIC
     CudaSPH_kernels

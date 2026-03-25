@@ -3,6 +3,8 @@
 #include <CudaSPH/grid/grid_transfer.h>
 #include <CudaSPH/grid/cuda_grid.h>
 #include <CudaSPH/io/vtk_writer.h>
+#include <CudaSPH/sph/cuda_kernels.cuh>
+#include <cuda_runtime.h>
 #include <iostream>
 #include <vector>
 #include <string>
@@ -10,12 +12,16 @@
 
 using namespace cudasph;
 
-// Particle data
+// Particle data with host and device storage
 struct Particles {
-    std::vector<Vec3d> positions;
-    std::vector<Vec3d> velocities;
-    std::vector<double> densities;
-    std::vector<double> pressures;
+    // Host data
+    std::vector<Vec3f> positions;
+    std::vector<Vec3f> velocities;
+    std::vector<float> densities;
+    std::vector<float> pressures;
+
+    // Device data
+    ParticlesDevice d_particles = {};
 
     size_t size() const { return positions.size(); }
 
@@ -25,17 +31,53 @@ struct Particles {
         densities.resize(n);
         pressures.resize(n);
     }
+
+    void allocateDevice() {
+        size_t n = size();
+        cudaMalloc(&d_particles.positions, n * sizeof(Vec3f));
+        cudaMalloc(&d_particles.velocities, n * sizeof(Vec3f));
+        cudaMalloc(&d_particles.densities, n * sizeof(float));
+        cudaMalloc(&d_particles.pressures, n * sizeof(float));
+        d_particles.count = static_cast<uint32_t>(n);
+    }
+
+    void uploadToDevice() {
+        size_t n = size();
+        cudaMemcpy(d_particles.positions, positions.data(), n * sizeof(Vec3f), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_particles.velocities, velocities.data(), n * sizeof(Vec3f), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_particles.densities, densities.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_particles.pressures, pressures.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+    }
+
+    void downloadFromDevice() {
+        size_t n = size();
+        cudaMemcpy(positions.data(), d_particles.positions, n * sizeof(Vec3f), cudaMemcpyDeviceToHost);
+        cudaMemcpy(velocities.data(), d_particles.velocities, n * sizeof(Vec3f), cudaMemcpyDeviceToHost);
+        cudaMemcpy(densities.data(), d_particles.densities, n * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(pressures.data(), d_particles.pressures, n * sizeof(float), cudaMemcpyDeviceToHost);
+    }
+
+    void freeDevice() {
+        cudaFree(d_particles.positions);
+        cudaFree(d_particles.velocities);
+        cudaFree(d_particles.densities);
+        cudaFree(d_particles.pressures);
+        d_particles = {};
+    }
 };
 
 // Initialize particles in a block
 void initializeParticles(Particles& particles, const Vec3d& min_corner, const Vec3d& max_corner, double spacing)
 {
-    std::vector<Vec3d> positions;
+    std::vector<Vec3f> positions;
 
     for (double x = min_corner.x; x <= max_corner.x; x += spacing) {
         for (double y = min_corner.y; y <= max_corner.y; y += spacing) {
             for (double z = min_corner.z; z <= max_corner.z; z += spacing) {
-                positions.push_back(Vec3d(x, y, z));
+                positions.push_back(Vec3f(
+                    static_cast<float>(x),
+                    static_cast<float>(y),
+                    static_cast<float>(z)));
             }
         }
     }
@@ -44,41 +86,12 @@ void initializeParticles(Particles& particles, const Vec3d& min_corner, const Ve
     particles.positions = positions;
 
     for (size_t i = 0; i < particles.size(); ++i) {
-        particles.velocities[i] = Vec3d(0.0);
-        particles.densities[i] = 1000.0;
-        particles.pressures[i] = 0.0;
+        particles.velocities[i] = Vec3f(0.0f);
+        particles.densities[i] = 1000.0f;
+        particles.pressures[i] = 0.0f;
     }
 
     std::cout << "Initialized " << particles.size() << " particles" << std::endl;
-}
-
-// Dummy WCSPH kernel - just applies gravity
-// Users should implement full WCSPH here
-void dummyWCSPHKernel(Particles& particles, const SimConfig& config)
-{
-    // This is a placeholder - real WCSPH would:
-    // 1. Find neighbors
-    // 2. Compute densities
-    // 3. Compute pressures
-    // 4. Compute pressure forces
-    // 5. Compute viscosity forces
-    // 6. Apply boundary conditions (using Discregrid SDF/density maps)
-    // 7. Integrate
-
-    // For now, just apply gravity and simple integration
-    Vec3d gravity(0.0, config.gravity, 0.0);
-
-    for (size_t i = 0; i < particles.size(); ++i) {
-        // Simple Euler integration
-        particles.velocities[i] += gravity * config.dt;
-        particles.positions[i] += particles.velocities[i] * config.dt;
-
-        // Simple floor collision (ground at y=0)
-        if (particles.positions[i].y < config.particle_radius) {
-            particles.positions[i].y = config.particle_radius;
-            particles.velocities[i].y *= -0.5; // Bounce with damping
-        }
-    }
 }
 
 void printUsage(const char* program)
@@ -166,6 +179,16 @@ int main(int argc, char** argv)
     double spacing = config.particle_radius * 2.0;
     initializeParticles(particles, config.water_block_min, config.water_block_max, spacing);
 
+    // Allocate and upload particles to GPU
+    particles.allocateDevice();
+    particles.uploadToDevice();
+
+    // Setup WCSPH parameters
+    WCSPHParams wcsph_params;
+    wcsph_params.dt = static_cast<float>(config.dt);
+    wcsph_params.particle_radius = static_cast<float>(config.particle_radius);
+    wcsph_params.gravity = Vec3f(0.0f, static_cast<float>(config.gravity), 0.0f);
+
     // Simulation loop
     std::cout << std::endl;
     std::cout << "Starting simulation:" << std::endl;
@@ -180,7 +203,8 @@ int main(int argc, char** argv)
     // Create async VTU writer
     VTUFrameWriter writer(config.output_prefix);
 
-    // Write initial state
+    // Download initial state and write
+    particles.downloadFromDevice();
     writer.writeFrame(
         particles.positions.data(),
         particles.velocities.data(),
@@ -190,11 +214,14 @@ int main(int argc, char** argv)
     );
 
     for (int step = 0; step < config.n_steps; ++step) {
-        // Run dummy WCSPH kernel
-        dummyWCSPHKernel(particles, config);
+        // Run WCSPH kernel on GPU
+        launchWCSPHKernel(particles.d_particles, wcsph_params);
 
         // Output
         if ((step + 1) % config.output_interval == 0) {
+            // Download from GPU only when writing output
+            particles.downloadFromDevice();
+
             writer.writeFrame(
                 particles.positions.data(),
                 particles.velocities.data(),
@@ -212,6 +239,8 @@ int main(int argc, char** argv)
     writer.flush();
 
     // Cleanup
+    particles.freeDevice();
+
     if (has_grid) {
         transfer.freeDevice(device_grid);
     }

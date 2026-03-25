@@ -27,9 +27,13 @@ public:
     // Load from OBJ file with explicit SDF generation settings
     // resolution: grid resolution in each dimension
     // invert: whether to invert the SDF (inside becomes outside)
+    // smoothing_length: SPH kernel support radius for volume map (0 = no volume map)
+    // rest_density: rest density for volume map computation
     bool loadFromOBJ(const std::string& obj_path,
                      const std::array<unsigned int, 3>& resolution = {50, 50, 50},
-                     bool invert = false);
+                     bool invert = false,
+                     double smoothing_length = 0.0,
+                     double rest_density = 1000.0);
 
     // Load from an existing Discregrid grid (takes ownership)
     bool loadFromGrid(std::unique_ptr<Discregrid::CubicLagrangeDiscreteGrid> grid);

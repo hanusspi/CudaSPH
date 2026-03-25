@@ -37,6 +37,11 @@ struct SimConfig {
     // SDF generation settings (only used if geometry_path is .obj)
     int sdf_resolution[3] = {50, 50, 50};
     bool sdf_invert = false;
+
+    // Volume map generation (for boundary handling)
+    // smoothing_length is typically 2-4x particle_radius
+    double smoothing_length = 0.1;
+    bool generate_volume_map = true;
 };
 
 // Load test configuration from JSON file

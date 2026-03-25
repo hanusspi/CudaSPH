@@ -2,9 +2,13 @@
 #include <Discregrid/cubic_lagrange_discrete_grid.hpp>
 #include <Discregrid/mesh/triangle_mesh.hpp>
 #include <Discregrid/geometry/TriangleMeshDistance.h>
+#include <sph_kernel.hpp>
+#include <gauss_quadrature.hpp>
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
+#include <limits>
+#include <vector>
 
 namespace cudasph {
 
@@ -50,7 +54,9 @@ bool GridTransfer::loadFromFile(const std::string& filename)
 
 bool GridTransfer::loadFromOBJ(const std::string& obj_path,
                                 const std::array<unsigned int, 3>& resolution,
-                                bool invert)
+                                bool invert,
+                                double smoothing_length,
+                                double rest_density)
 {
     std::cout << "Loading mesh from: " << obj_path << std::endl;
 
@@ -81,25 +87,89 @@ bool GridTransfer::loadFromOBJ(const std::string& obj_path,
         // Create discrete grid
         m_grid = std::make_unique<Discregrid::CubicLagrangeDiscreteGrid>(domain, resolution);
 
-        // Define SDF function
-        Discregrid::DiscreteGrid::ContinuousFunction func;
+        // Define SDF function (field 0)
+        Discregrid::DiscreteGrid::ContinuousFunction sdf_func;
         if (invert) {
-            func = [&md](const Eigen::Vector3d& xi) {
+            sdf_func = [&md](const Eigen::Vector3d& xi) {
                 return -1.0 * md.signed_distance(xi).distance;
             };
         } else {
-            func = [&md](const Eigen::Vector3d& xi) {
+            sdf_func = [&md](const Eigen::Vector3d& xi) {
                 return md.signed_distance(xi).distance;
             };
         }
 
-        // Generate the discretization
+        // Generate the SDF discretization
         std::cout << "Generating SDF discretization..." << std::endl;
-        m_grid->addFunction(func, true);
-        std::cout << "SDF generation complete" << std::endl;
+        m_grid->addFunction(sdf_func, true);
+        std::cout << "SDF generation complete (field 0)" << std::endl;
+
+        // Generate volume map if smoothing_length > 0 (field 1)
+        if (smoothing_length > 0.0) {
+            std::cout << "Generating volume map with h=" << smoothing_length
+                      << ", rho0=" << rest_density << "..." << std::endl;
+
+            // Setup SPH kernel
+            CubicKernel sph_kernel;
+            sph_kernel.setRadius(smoothing_length);
+
+            double h = smoothing_length;
+            double cell_diag = m_grid->cellSize().norm();
+
+            // Gamma function (boundary indicator)
+            auto gamma = [&](const Eigen::Vector3d& x) -> double {
+                double dist = m_grid->interpolate(0u, x);
+                if (dist == std::numeric_limits<double>::max()) return 0.0;
+                if (dist > h) return 0.0;
+                return 1.0 - dist / h;
+            };
+
+            // Integration domain
+            Eigen::AlignedBox3d int_domain(
+                Eigen::Vector3d::Constant(-h),
+                Eigen::Vector3d::Constant(h)
+            );
+
+            // Density/volume function (Bender 2019 style)
+            auto density_func = [&](const Eigen::Vector3d& x) -> double {
+                double dist = m_grid->interpolate(0u, x);
+                if (dist == std::numeric_limits<double>::max()) return 0.0;
+                if (dist > 2.0 * h) return 0.0;
+
+                auto integrand = [&](const Eigen::Vector3d& xi) -> double {
+                    return gamma(x + xi) * sph_kernel.W(xi);
+                };
+
+                double res = GaussQuadrature::integrate(integrand, int_domain, 30);
+                return rest_density * res;
+            };
+
+            // Domain check - only compute near the boundary
+            auto domain_check = [&](const Eigen::Vector3d& x_) -> bool {
+                Eigen::Vector3d x = x_.cwiseMax(m_grid->domain().min())
+                                      .cwiseMin(m_grid->domain().max());
+                double dist = m_grid->interpolate(0u, x);
+                if (dist == std::numeric_limits<double>::max()) return false;
+                return -6.0 * h < dist + cell_diag && dist - cell_diag < 2.0 * h;
+            };
+
+            // Add volume map as field 1
+            m_grid->addFunction(density_func, true, domain_check);
+            std::cout << "Volume map generation complete (field 1)" << std::endl;
+
+            // Reduce fields for sparse storage
+            std::cout << "Reducing fields for sparse storage..." << std::endl;
+            m_grid->reduceField(0u, [&](const Eigen::Vector3d&, double v) {
+                return -6.0 * h < v + cell_diag && v - cell_diag < 2.0 * h;
+            });
+            m_grid->reduceField(1u, [&](const Eigen::Vector3d&, double v) {
+                return 0.0 <= v && v <= 3.0 * rest_density;
+            });
+            std::cout << "Field reduction complete" << std::endl;
+        }
 
     } catch (const std::exception& e) {
-        std::cerr << "Failed to generate SDF from " << obj_path << ": " << e.what() << std::endl;
+        std::cerr << "Failed to generate grid from " << obj_path << ": " << e.what() << std::endl;
         return false;
     }
 
@@ -118,27 +188,39 @@ bool GridTransfer::prepareHostData()
         return false;
     }
 
-    // Extract domain info
+    // Extract domain info (convert double to float for GPU)
     const auto& domain = m_grid->domain();
     const auto& resolution = m_grid->resolution();
     const auto& cell_size = m_grid->cellSize();
     const auto& inv_cell_size = m_grid->invCellSize();
 
-    m_params.domain_min = Vec3d(domain.min().x(), domain.min().y(), domain.min().z());
-    m_params.domain_max = Vec3d(domain.max().x(), domain.max().y(), domain.max().z());
+    m_params.domain_min = Vec3f(
+        static_cast<float>(domain.min().x()),
+        static_cast<float>(domain.min().y()),
+        static_cast<float>(domain.min().z()));
+    m_params.domain_max = Vec3f(
+        static_cast<float>(domain.max().x()),
+        static_cast<float>(domain.max().y()),
+        static_cast<float>(domain.max().z()));
     m_params.resolution[0] = resolution[0];
     m_params.resolution[1] = resolution[1];
     m_params.resolution[2] = resolution[2];
-    m_params.cell_size = Vec3d(cell_size.x(), cell_size.y(), cell_size.z());
-    m_params.inv_cell_size = Vec3d(inv_cell_size.x(), inv_cell_size.y(), inv_cell_size.z());
-    m_params.n_cells = m_grid->nCells();
+    m_params.cell_size = Vec3f(
+        static_cast<float>(cell_size.x()),
+        static_cast<float>(cell_size.y()),
+        static_cast<float>(cell_size.z()));
+    m_params.inv_cell_size = Vec3f(
+        static_cast<float>(inv_cell_size.x()),
+        static_cast<float>(inv_cell_size.y()),
+        static_cast<float>(inv_cell_size.z()));
+    m_params.n_cells = static_cast<uint32_t>(m_grid->nCells());
 
     // Get internal data via public getters
     const auto& nodes = m_grid->nodes();
     const auto& cells = m_grid->cells();
     const auto& cell_map = m_grid->cellMap();
 
-    m_params.n_fields = nodes.size();
+    m_params.n_fields = static_cast<uint32_t>(nodes.size());
 
     // Prepare storage for each field
     m_host_fields.resize(m_params.n_fields);
@@ -189,16 +271,20 @@ bool GridTransfer::uploadToDevice(CudaGridDevice& device_grid)
     device_grid.fields = new CudaGridFieldDevice[m_params.n_fields];
 
     // Upload each field
-    for (size_t f = 0; f < m_params.n_fields; ++f) {
+    for (uint32_t f = 0; f < m_params.n_fields; ++f) {
         CudaGridFieldDevice& df = device_grid.fields[f];
         const CudaGridFieldHost& hf = m_host_fields[f];
 
-        df.n_nodes = hf.n_nodes;
-        df.n_active_cells = hf.n_active_cells;
+        df.n_nodes = static_cast<uint32_t>(hf.n_nodes);
+        df.n_active_cells = static_cast<uint32_t>(hf.n_active_cells);
 
-        // Allocate and copy nodes
-        cudaMalloc(&df.d_nodes, hf.n_nodes * sizeof(double));
-        cudaMemcpy(df.d_nodes, hf.nodes, hf.n_nodes * sizeof(double), cudaMemcpyHostToDevice);
+        // Convert nodes from double to float and upload
+        std::vector<float> nodes_float(hf.n_nodes);
+        for (size_t i = 0; i < hf.n_nodes; ++i) {
+            nodes_float[i] = static_cast<float>(hf.nodes[i]);
+        }
+        cudaMalloc(&df.d_nodes, hf.n_nodes * sizeof(float));
+        cudaMemcpy(df.d_nodes, nodes_float.data(), hf.n_nodes * sizeof(float), cudaMemcpyHostToDevice);
 
         // Allocate and copy cells (32 indices per active cell)
         cudaMalloc(&df.d_cells, hf.n_active_cells * 32 * sizeof(uint32_t));

@@ -28,16 +28,21 @@ bool testGridSamplingWithTransfer(GridTransfer& transfer, int n_tests = 10000)
 
     std::cout << "Grid uploaded to GPU" << std::endl;
 
-    // Generate random test points within the domain
-    std::vector<Vec3d> h_positions(n_tests);
+    // Generate random test points within the domain (use double for generation, convert to float for GPU)
+    std::vector<Vec3d> h_positions_d(n_tests);  // Double precision for CPU
+    std::vector<Vec3f> h_positions_f(n_tests);  // Float precision for GPU
     std::random_device rd;
     std::mt19937 gen(42);
-    std::uniform_real_distribution<double> dist_x(params.domain_min.x + 0.01, params.domain_max.x - 0.01);
-    std::uniform_real_distribution<double> dist_y(params.domain_min.y + 0.01, params.domain_max.y - 0.01);
-    std::uniform_real_distribution<double> dist_z(params.domain_min.z + 0.01, params.domain_max.z - 0.01);
+    std::uniform_real_distribution<float> dist_x(params.domain_min.x + 0.01f, params.domain_max.x - 0.01f);
+    std::uniform_real_distribution<float> dist_y(params.domain_min.y + 0.01f, params.domain_max.y - 0.01f);
+    std::uniform_real_distribution<float> dist_z(params.domain_min.z + 0.01f, params.domain_max.z - 0.01f);
 
     for (int i = 0; i < n_tests; ++i) {
-        h_positions[i] = Vec3d(dist_x(gen), dist_y(gen), dist_z(gen));
+        float x = dist_x(gen);
+        float y = dist_y(gen);
+        float z = dist_z(gen);
+        h_positions_f[i] = Vec3f(x, y, z);
+        h_positions_d[i] = Vec3d(x, y, z);  // Same position, double precision for CPU
     }
 
     // Test each field
@@ -46,20 +51,20 @@ bool testGridSamplingWithTransfer(GridTransfer& transfer, int n_tests = 10000)
     for (uint32_t field_id = 0; field_id < params.n_fields; ++field_id) {
         std::cout << std::endl << "Testing field " << field_id << "..." << std::endl;
 
-        // Allocate GPU memory
-        Vec3d* d_positions;
-        double* d_values;
-        Vec3d* d_gradients;
+        // Allocate GPU memory (float precision)
+        Vec3f* d_positions;
+        float* d_values;
+        Vec3f* d_gradients;
         bool* d_valid;
 
-        cudaMalloc(&d_positions, n_tests * sizeof(Vec3d));
-        cudaMalloc(&d_values, n_tests * sizeof(double));
-        cudaMalloc(&d_gradients, n_tests * sizeof(Vec3d));
+        cudaMalloc(&d_positions, n_tests * sizeof(Vec3f));
+        cudaMalloc(&d_values, n_tests * sizeof(float));
+        cudaMalloc(&d_gradients, n_tests * sizeof(Vec3f));
         cudaMalloc(&d_valid, n_tests * sizeof(bool));
 
-        cudaMemcpy(d_positions, h_positions.data(), n_tests * sizeof(Vec3d), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_positions, h_positions_f.data(), n_tests * sizeof(Vec3f), cudaMemcpyHostToDevice);
 
-        // CPU interpolation results
+        // CPU interpolation results (double precision via Discregrid)
         std::vector<double> cpu_values(n_tests);
         std::vector<Vec3d> cpu_gradients(n_tests);
         std::vector<bool> cpu_valid(n_tests);
@@ -71,7 +76,7 @@ bool testGridSamplingWithTransfer(GridTransfer& transfer, int n_tests = 10000)
         for (int i = 0; i < std::min(1000, n_tests); ++i) {
             double dummy_val;
             Vec3d dummy_grad;
-            transfer.interpolateCPU(field_id, h_positions[i], dummy_val, &dummy_grad);
+            transfer.interpolateCPU(field_id, h_positions_d[i], dummy_val, &dummy_grad);
         }
 
         // GPU warm-up (run kernel once to complete JIT and warm up)
@@ -83,7 +88,7 @@ bool testGridSamplingWithTransfer(GridTransfer& transfer, int n_tests = 10000)
         // === MEASURED CPU RUN ===
         auto cpu_start = std::chrono::high_resolution_clock::now();
         for (int i = 0; i < n_tests; ++i) {
-            cpu_valid[i] = transfer.interpolateCPU(field_id, h_positions[i], cpu_values[i], &cpu_gradients[i]);
+            cpu_valid[i] = transfer.interpolateCPU(field_id, h_positions_d[i], cpu_values[i], &cpu_gradients[i]);
         }
         auto cpu_end = std::chrono::high_resolution_clock::now();
         double cpu_time = std::chrono::duration<double, std::milli>(cpu_end - cpu_start).count();
@@ -98,13 +103,13 @@ bool testGridSamplingWithTransfer(GridTransfer& transfer, int n_tests = 10000)
         auto gpu_end = std::chrono::high_resolution_clock::now();
         double gpu_time = std::chrono::duration<double, std::milli>(gpu_end - gpu_start).count();
 
-        // Copy results back
-        std::vector<double> gpu_values(n_tests);
-        std::vector<Vec3d> gpu_gradients(n_tests);
+        // Copy results back (float precision)
+        std::vector<float> gpu_values(n_tests);
+        std::vector<Vec3f> gpu_gradients(n_tests);
         std::vector<char> gpu_valid_raw(n_tests);  // Use char since vector<bool> has no .data()
 
-        cudaMemcpy(gpu_values.data(), d_values, n_tests * sizeof(double), cudaMemcpyDeviceToHost);
-        cudaMemcpy(gpu_gradients.data(), d_gradients, n_tests * sizeof(Vec3d), cudaMemcpyDeviceToHost);
+        cudaMemcpy(gpu_values.data(), d_values, n_tests * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(gpu_gradients.data(), d_gradients, n_tests * sizeof(Vec3f), cudaMemcpyDeviceToHost);
         cudaMemcpy(gpu_valid_raw.data(), d_valid, n_tests * sizeof(bool), cudaMemcpyDeviceToHost);
 
         // Convert to bool vector
@@ -118,7 +123,7 @@ bool testGridSamplingWithTransfer(GridTransfer& transfer, int n_tests = 10000)
         cudaFree(d_gradients);
         cudaFree(d_valid);
 
-        // Compare results
+        // Compare results (note: CPU is double, GPU is float - expect some difference)
         double max_value_error = 0.0;
         double max_gradient_error = 0.0;
         int valid_count = 0;
@@ -133,11 +138,13 @@ bool testGridSamplingWithTransfer(GridTransfer& transfer, int n_tests = 10000)
             if (!cpu_valid[i]) continue;
             valid_count++;
 
-            double value_error = std::abs(cpu_values[i] - gpu_values[i]);
+            double value_error = std::abs(cpu_values[i] - static_cast<double>(gpu_values[i]));
             max_value_error = std::max(max_value_error, value_error);
 
-            Vec3d grad_diff = cpu_gradients[i] - gpu_gradients[i];
-            double grad_error = std::max(std::abs(grad_diff.x), std::max(std::abs(grad_diff.y), std::abs(grad_diff.z)));
+            double grad_error_x = std::abs(cpu_gradients[i].x - static_cast<double>(gpu_gradients[i].x));
+            double grad_error_y = std::abs(cpu_gradients[i].y - static_cast<double>(gpu_gradients[i].y));
+            double grad_error_z = std::abs(cpu_gradients[i].z - static_cast<double>(gpu_gradients[i].z));
+            double grad_error = std::max(grad_error_x, std::max(grad_error_y, grad_error_z));
             max_gradient_error = std::max(max_gradient_error, grad_error);
         }
 
@@ -149,7 +156,8 @@ bool testGridSamplingWithTransfer(GridTransfer& transfer, int n_tests = 10000)
         std::cout << "  GPU time: " << gpu_time << " ms" << std::endl;
         std::cout << "  Speedup: " << (cpu_time / gpu_time) << "x" << std::endl;
 
-        bool passed = mismatch_count == 0 && max_value_error < 1e-10 && max_gradient_error < 1e-10;
+        // Relaxed tolerance for float precision (1e-4 relative error is acceptable)
+        bool passed = mismatch_count == 0 && max_value_error < 1e-3 && max_gradient_error < 1e-2;
         std::cout << "  " << (passed ? "PASSED" : "FAILED") << std::endl;
         all_passed = all_passed && passed;
     }

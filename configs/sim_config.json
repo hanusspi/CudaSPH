@@ -12,6 +12,9 @@
     "output_interval": 10,
     "output_prefix": "G:/OneWeekProjects/CudaSPH/output/particles",
 
-    "sdf_resolution": [50, 50, 50],
-    "sdf_invert": false
+    "sdf_resolution": [10, 10, 10],
+    "sdf_invert": false,
+
+    "smoothing_length": 0.1,
+    "generate_volume_map": true
 }

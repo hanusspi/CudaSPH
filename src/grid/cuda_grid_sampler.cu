@@ -6,19 +6,19 @@ namespace cudasph {
 __global__ void interpolateKernel(
     CudaGridParams params,
     CudaGridFieldDevice field,
-    const Vec3d* positions,
-    double* values,
-    Vec3d* gradients,
+    const Vec3f* positions,
+    float* values,
+    Vec3f* gradients,
     bool* valid,
-    size_t n_points)
+    uint32_t n_points)
 {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_points) return;
 
-    Vec3d pos = positions[idx];
-    double value = 0.0;
-    Vec3d grad;
-    Vec3d* grad_ptr = gradients ? &grad : nullptr;
+    Vec3f pos = positions[idx];
+    float value = 0.0f;
+    Vec3f grad;
+    Vec3f* grad_ptr = gradients ? &grad : nullptr;
 
     bool is_valid = sampleField(params, field, pos, value, grad_ptr);
 
@@ -34,11 +34,11 @@ __global__ void interpolateKernel(
 void launchInterpolation(
     const CudaGridDevice& grid,
     uint32_t field_id,
-    const Vec3d* d_positions,
-    double* d_values,
-    Vec3d* d_gradients,
+    const Vec3f* d_positions,
+    float* d_values,
+    Vec3f* d_gradients,
     bool* d_valid,
-    size_t n_points,
+    uint32_t n_points,
     cudaStream_t stream)
 {
     if (n_points == 0 || field_id >= grid.n_fields) return;

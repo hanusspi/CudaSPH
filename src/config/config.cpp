@@ -140,6 +140,15 @@ std::optional<SimConfig> loadSimConfig(const std::string& json_path)
             config.sdf_invert = j["sdf_invert"].get<bool>();
         }
 
+        // Volume map settings
+        if (j.contains("smoothing_length")) {
+            config.smoothing_length = j["smoothing_length"].get<double>();
+        }
+
+        if (j.contains("generate_volume_map")) {
+            config.generate_volume_map = j["generate_volume_map"].get<bool>();
+        }
+
         return config;
     } catch (const json::exception& e) {
         std::cerr << "JSON parse error: " << e.what() << std::endl;
@@ -246,7 +255,10 @@ bool loadGridFromConfig(GridTransfer& transfer, const SimConfig& config)
             static_cast<unsigned int>(config.sdf_resolution[1]),
             static_cast<unsigned int>(config.sdf_resolution[2])
         };
-        return transfer.loadFromOBJ(config.geometry_path, resolution, config.sdf_invert);
+        // Pass smoothing_length (0 if volume map disabled) and rest_density
+        double smoothing = config.generate_volume_map ? config.smoothing_length : 0.0;
+        return transfer.loadFromOBJ(config.geometry_path, resolution, config.sdf_invert,
+                                     smoothing, config.rest_density);
     } else {
         return transfer.loadFromFile(config.geometry_path);
     }
