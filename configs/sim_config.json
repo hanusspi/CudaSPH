@@ -1,0 +1,17 @@
+{
+    "geometry_path": "G:\\OneWeekProjects\\CudaSPH\\data\\UnitBox.obj",
+
+    "water_block_min": [0.0, 0.5, 0.0],
+    "water_block_max": [0.5, 1.0, 0.5],
+
+    "particle_radius": 0.025,
+    "dt": 0.01,
+    "rest_density": 1000.0,
+    "gravity": -9.81,
+    "n_steps": 1000,
+    "output_interval": 10,
+    "output_prefix": "G:/OneWeekProjects/CudaSPH/output/particles",
+
+    "sdf_resolution": [50, 50, 50],
+    "sdf_invert": false
+}

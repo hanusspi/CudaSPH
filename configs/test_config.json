@@ -1,0 +1,8 @@
+{
+    "geometry_path": "G:\\OneWeekProjects\\CudaSPH\\data\\UnitBox.obj",
+    "output_path": "output/test_results",
+    "n_tests": 100000,
+
+    "sdf_resolution": [32, 32, 32],
+    "sdf_invert": false
+}
